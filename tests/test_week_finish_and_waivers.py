@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
+from week_status_cache import WeekStatusCache
 from cogs.admin import Admin
 from cogs.announcements import Announcements, NEW_YORK
 from cogs.manageteam import ManageTeam
@@ -83,6 +84,7 @@ class WeekFinishAndWaiverTests(unittest.IsolatedAsyncioTestCase):
             session.add(TeamOnWaivers(league_id=1, team_number="44"))
             session.commit()
         self.bot = SimpleNamespace(
+            week_statuses=WeekStatusCache(),
             async_session=lambda: AsyncSessionAdapter(self.engine),
             getCurrentWeek=AsyncMock(return_value=SimpleNamespace(year=2026, week=1)),
         )
@@ -96,6 +98,10 @@ class WeekFinishAndWaiverTests(unittest.IsolatedAsyncioTestCase):
             response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
             original_response=AsyncMock(return_value=self.message),
         )
+
+    async def asyncSetUp(self):
+        async with self.bot.async_session() as session:
+            await self.bot.week_statuses.load(session)
 
     def tearDown(self):
         self.engine.dispose()
@@ -161,6 +167,19 @@ class WeekFinishAndWaiverTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(claim.team_claimed, "27")
             self.assertEqual(claim.team_to_drop, "33")
         self.assertTrue(self.status().lineups_locked)
+
+    async def test_generating_weeks_replaces_cached_year(self):
+        await Admin.genWeeks.callback(self.admin, self.interaction, 2026, 7)
+        self.assertTrue(self.bot.week_statuses.get(2026, 7).active)
+        self.assertIsNotNone(self.status(7))
+
+        await Admin.genWeeks.callback(self.admin, self.interaction, 2026)
+        self.assertEqual(
+            [status.week for status in self.bot.week_statuses.ordered()],
+            list(range(1, 7)),
+        )
+        self.assertIsNone(self.status(7))
+        self.assertFalse(self.bot.week_statuses.get(2026, 1).scores_finalized)
 
     async def test_finish_rechecks_finalization_before_deactivating(self):
         self.assertFalse(await self.admin.finishWeekTask(2026, 5, require_finalized=True))

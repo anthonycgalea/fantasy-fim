@@ -7,10 +7,11 @@ from zoneinfo import ZoneInfo
 
 import discord
 from discord.ext import commands, tasks
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, tuple_, update
 
 from models.scores import WeekStatus
 from week_lifecycle import add_week_teams_to_waivers
+from week_status_cache import WEEK_STATUS_COLUMNS
 from models.transactions import TradeProposal, TradeTeams
 
 logger = logging.getLogger("discord")
@@ -81,20 +82,31 @@ class Announcements(commands.Cog):
         if now.hour < 16:
             cutoff_date -= datetime.timedelta(days=1)
 
-        async with self.bot.async_session() as session:
-            async with session.begin():
+        cache = self.bot.week_statuses
+        async with cache.write_lock:
+            due_weeks = [
+                (status.year, status.week)
+                for status in cache.ordered()
+                if status.active and not status.lineups_locked
+                and status.week_start_date is not None
+                and status.week_start_date <= cutoff_date
+            ]
+            if not due_weeks:
+                return []
+            async with self.bot.async_session() as session:
                 result = await session.execute(
                     update(WeekStatus)
                     .where(
+                        tuple_(WeekStatus.year, WeekStatus.week).in_(due_weeks),
                         WeekStatus.active.is_(True),
                         WeekStatus.lineups_locked.is_(False),
-                        WeekStatus.week_start_date.is_not(None),
                         WeekStatus.week_start_date <= cutoff_date,
                     )
                     .values(lineups_locked=True)
-                    .returning(WeekStatus.year, WeekStatus.week)
+                    .returning(*WEEK_STATUS_COLUMNS)
                 )
-                locked_weeks = result.all()
+                updated_weeks = result.mappings().all()
+                locked_weeks = sorted((row["year"], row["week"]) for row in updated_weeks)
                 if locked_weeks:
                     for year, week in locked_weeks:
                         await add_week_teams_to_waivers(session, year, week)
@@ -102,6 +114,7 @@ class Announcements(commands.Cog):
                     await session.execute(delete(TradeTeams))
                     await session.flush()
                     await session.execute(delete(TradeProposal))
+                await cache.commit(session, updated_weeks)
             return locked_weeks
 
     @tasks.loop(time=datetime.time(hour=22, tzinfo=NEW_YORK))
@@ -119,17 +132,11 @@ class Announcements(commands.Cog):
         now = datetime.datetime.now(NEW_YORK) if now is None else now.astimezone(NEW_YORK)
         if now.weekday() not in (4, 5):
             return
-        async with self.bot.async_session() as session:
-            result = await session.execute(
-                select(WeekStatus.year, WeekStatus.week)
-                .where(
-                    WeekStatus.active.is_(True),
-                    WeekStatus.lineups_locked.is_(True),
-                    WeekStatus.scores_finalized.is_(False),
-                )
-                .order_by(WeekStatus.year, WeekStatus.week)
-            )
-            weeks = result.all()
+        weeks = [
+            (status.year, status.week)
+            for status in self.bot.week_statuses.ordered()
+            if status.active and status.lineups_locked and not status.scores_finalized
+        ]
         if not weeks:
             return
         admin = self.bot.get_cog("Admin")
@@ -159,18 +166,12 @@ class Announcements(commands.Cog):
         cutoff_date = now.date()
         if now.hour < 21:
             cutoff_date -= datetime.timedelta(days=1)
-        async with self.bot.async_session() as session:
-            result = await session.execute(
-                select(WeekStatus.year, WeekStatus.week)
-                .where(
-                    WeekStatus.active.is_(True),
-                    WeekStatus.scores_finalized.is_(False),
-                    WeekStatus.week_end_date.is_not(None),
-                    WeekStatus.week_end_date <= cutoff_date,
-                )
-                .order_by(WeekStatus.year, WeekStatus.week)
-            )
-            weeks = result.all()
+        weeks = [
+            (status.year, status.week)
+            for status in self.bot.week_statuses.ordered()
+            if status.active and not status.scores_finalized
+            and status.week_end_date is not None and status.week_end_date <= cutoff_date
+        ]
         if not weeks:
             return
         admin = self.bot.get_cog("Admin")
@@ -198,18 +199,12 @@ class Announcements(commands.Cog):
 
     async def run_due_week_finishes(self, now=None):
         now = datetime.datetime.now(NEW_YORK) if now is None else now.astimezone(NEW_YORK)
-        async with self.bot.async_session() as session:
-            result = await session.execute(
-                select(WeekStatus.year, WeekStatus.week)
-                .where(
-                    WeekStatus.active.is_(True),
-                    WeekStatus.scores_finalized.is_(True),
-                    WeekStatus.week_end_date.is_not(None),
-                    WeekStatus.week_end_date < now.date(),
-                )
-                .order_by(WeekStatus.year, WeekStatus.week)
-            )
-            weeks = result.all()
+        weeks = [
+            (status.year, status.week)
+            for status in self.bot.week_statuses.ordered()
+            if status.active and status.scores_finalized
+            and status.week_end_date is not None and status.week_end_date < now.date()
+        ]
         if not weeks:
             return
         admin = self.bot.get_cog("Admin")

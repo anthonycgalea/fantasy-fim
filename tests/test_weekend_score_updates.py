@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
+from week_status_cache import WeekStatusCache
 from cogs.admin import Admin
 from cogs.announcements import Announcements, NEW_YORK
 from models.base import Base
@@ -54,11 +55,16 @@ class WeekendScoreUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.admin = SimpleNamespace(runScoreUpdate=AsyncMock())
         self.channel = SimpleNamespace(send=AsyncMock())
         self.bot = SimpleNamespace(
+            week_statuses=WeekStatusCache(),
             async_session=lambda: AsyncSessionAdapter(self.engine),
             get_cog=Mock(return_value=self.admin),
             get_channel=Mock(return_value=self.channel),
         )
         self.cog = Announcements(self.bot)
+
+    async def asyncSetUp(self):
+        async with self.bot.async_session() as session:
+            await self.bot.week_statuses.load(session)
 
     def tearDown(self):
         self.engine.dispose()
@@ -93,6 +99,8 @@ class WeekendScoreUpdateTests(unittest.IsolatedAsyncioTestCase):
                 lineups_locked=True, scores_finalized=False,
             ))
             session.commit()
+        async with self.bot.async_session() as session:
+            await self.bot.week_statuses.load(session)
         self.admin.runScoreUpdate.side_effect = [RuntimeError("failed"), True]
         await self.cog.run_scheduled_score_updates(
             datetime.datetime(2026, 10, 23, 22, tzinfo=NEW_YORK)
