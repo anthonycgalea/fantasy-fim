@@ -15,6 +15,8 @@ import cogs.admin as admin
 from models.base import Base
 from models.scores import FantasyTeam, League, PlayerAuthorized, WeekStatus
 
+from week_status_cache import WeekStatusCache
+
 load_dotenv()
 
 logger = logging.getLogger("discord")
@@ -48,6 +50,7 @@ class FantasyFiMBot(commands.Bot):
             pool_recycle=180,
             connect_args={"ssl": True},
         )
+        self.week_statuses = WeekStatusCache()
         self.async_session = async_sessionmaker(self.engine, expire_on_commit=False)
 
     async def setup_db(self):
@@ -138,18 +141,13 @@ class FantasyFiMBot(commands.Bot):
             # Return True if user is NOT in the league (no teams found)
             return len(found_teams) == 0
 
-    async def getCurrentWeek(self) -> WeekStatus:
-        async with self.async_session() as session:
-            stmt = (
-                select(WeekStatus)
-                .where(WeekStatus.active)
-                .order_by(WeekStatus.year.asc(), WeekStatus.week.asc())
-            )
-            result = await session.execute(stmt)
-            return result.scalars().first()
+    async def getCurrentWeek(self) -> WeekStatus | None:
+        return next((status for status in self.week_statuses.ordered() if status.active), None)
 
     async def setup_hook(self):
         await self.setup_db()
+        async with self.async_session() as session:
+            await self.week_statuses.load(session)
         await self.load_extension("cogs.general")
         await self.load_extension("cogs.announcements")
         await self.load_extension("cogs.scores")

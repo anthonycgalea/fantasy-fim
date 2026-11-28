@@ -40,6 +40,7 @@ from models.transactions import (
     WaiverPriority,
 )
 from models.users import Player
+from week_status_cache import WEEK_STATUS_COLUMNS
 
 logger = logging.getLogger("discord")
 TBA_API_ENDPOINT = "https://www.thebluealliance.com/api/v3/"
@@ -753,31 +754,35 @@ class Admin(commands.Cog):
                                     embed=teamRegistrationChangeEmbed
                                 )
 
-                    for week in sorted(week_start_dates.keys() | week_end_dates.keys()):
-                        dates = {}
-                        if week in week_start_dates:
-                            dates["week_start_date"] = week_start_dates[week]
-                        if week in week_end_dates:
-                            dates["week_end_date"] = week_end_dates[week]
-                        stmt = insert(WeekStatus).values(
-                            year=int(year),
-                            week=week,
-                            **dates,
-                            lineups_locked=False,
-                            scores_finalized=False,
-                            tuesday_processed=False,
-                            wednesday_processed=False,
-                            thursday_processed=False,
-                            active=True,
-                        )
-                        await session.execute(
-                            stmt.on_conflict_do_update(
-                                index_elements=["year", "week"],
-                                set_={name: getattr(stmt.excluded, name) for name in dates},
+                    cache = self.bot.week_statuses
+                    async with cache.write_lock:
+                        updated_weeks = []
+                        for week in sorted(week_start_dates.keys() | week_end_dates.keys()):
+                            dates = {}
+                            if week in week_start_dates:
+                                dates["week_start_date"] = week_start_dates[week]
+                            if week in week_end_dates:
+                                dates["week_end_date"] = week_end_dates[week]
+                            stmt = insert(WeekStatus).values(
+                                year=int(year),
+                                week=week,
+                                **dates,
+                                lineups_locked=False,
+                                scores_finalized=False,
+                                tuesday_processed=False,
+                                wednesday_processed=False,
+                                thursday_processed=False,
+                                active=True,
                             )
-                        )
+                            result = await session.execute(
+                                stmt.on_conflict_do_update(
+                                    index_elements=["year", "week"],
+                                    set_={name: getattr(stmt.excluded, name) for name in dates},
+                                ).returning(*WEEK_STATUS_COLUMNS)
+                            )
+                            updated_weeks.extend(result.mappings())
 
-                    await session.commit()
+                        await cache.commit(session, updated_weeks)
 
                     await eventsLog.edit(embed=newEventsEmbed)
 
@@ -955,12 +960,7 @@ class Admin(commands.Cog):
     async def scoreWeekTask(self, interaction: discord.Interaction, year, week):
         async with self.bot.async_session() as session:
             message = await interaction.original_response() if interaction is not None else None
-            week_result = await session.execute(
-                select(WeekStatus).where(
-                    WeekStatus.week == week, WeekStatus.year == year
-                )
-            )
-            weekStatus = week_result.scalars().first()
+            weekStatus = self.bot.week_statuses.get(year, week)
             if weekStatus is None:
                 if message is not None:
                     await message.edit(content="No week to score.")
@@ -1062,12 +1062,7 @@ class Admin(commands.Cog):
                 select(League).where(League.is_fim, League.year == year)
             )
             allLeagues = leagues_result.scalars().all()
-            week_result = await session.execute(
-                select(WeekStatus).where(
-                    WeekStatus.week == week, WeekStatus.year == year
-                )
-            )
-            weekStatus = week_result.scalars().first()
+            weekStatus = self.bot.week_statuses.get(year, week)
             if weekStatus is None:
                 if message is not None:
                     await message.edit(content="No week to score.")
@@ -1364,12 +1359,7 @@ class Admin(commands.Cog):
         self, interaction: discord.Interaction, year, week
     ):
         async with self.bot.async_session() as session:
-            week_result = await session.execute(
-                select(WeekStatus).where(
-                    WeekStatus.year == year, WeekStatus.week == week
-                )
-            )
-            week_status = week_result.scalars().first()
+            week_status = self.bot.week_statuses.get(year, week)
             if not week_status:
                 if interaction is not None:
                     await interaction.followup.send(
@@ -1487,13 +1477,7 @@ class Admin(commands.Cog):
         self, interaction: discord.Interaction, year, week
     ):
         async with self.bot.async_session() as session:
-            # Query for the week status to check if scores are finalized
-            week_result = await session.execute(
-                select(WeekStatus).where(
-                    WeekStatus.year == year, WeekStatus.week == week
-                )
-            )
-            week_status = week_result.scalars().first()
+            week_status = self.bot.week_statuses.get(year, week)
 
             if not week_status:
                 if interaction is not None:
@@ -2298,15 +2282,22 @@ class Admin(commands.Cog):
             if not await self.scoreAllLeaguesTask(interaction, year, week, states=states):
                 return False
             if final:
-                async with self.bot.async_session() as session:
-                    week_result = await session.execute(
-                        select(WeekStatus).where(
-                            WeekStatus.year == year, WeekStatus.week == week
+                cache = self.bot.week_statuses
+                async with cache.write_lock, self.bot.async_session() as session:
+                    result = await session.execute(
+                        update(WeekStatus)
+                        .where(
+                            WeekStatus.year == year,
+                            WeekStatus.week == week,
+                            WeekStatus.scores_finalized.is_(False),
                         )
+                        .values(scores_finalized=True)
+                        .returning(*WEEK_STATUS_COLUMNS)
                     )
-                    status = week_result.scalars().first()
-                    status.scores_finalized = True
-                    await session.commit()
+                    updated_weeks = result.mappings().all()
+                    if not updated_weeks:
+                        return False
+                    await cache.commit(session, updated_weeks)
             await self.notifyWeeklyScoresTask(interaction, year, week)
             await self.getLeagueStandingsTask(interaction, year, week)
             return True
@@ -2603,20 +2594,27 @@ class Admin(commands.Cog):
             if currentWeek is None:
                 await interaction.response.send_message("No active week")
                 return
-            async with self.bot.async_session() as session:
-                weekToMod_result = await session.execute(
-                    select(WeekStatus).where(
+            cache = self.bot.week_statuses
+            async with cache.write_lock, self.bot.async_session() as session:
+                result = await session.execute(
+                    update(WeekStatus)
+                    .where(
                         WeekStatus.year == currentWeek.year,
                         WeekStatus.week == currentWeek.week,
                     )
+                    .values(lineups_locked=True)
+                    .returning(*WEEK_STATUS_COLUMNS)
                 )
-                weekToMod = weekToMod_result.scalars().first()
-                weekToMod.lineups_locked = True
-                await add_week_teams_to_waivers(session, currentWeek.year, currentWeek.week)
-                await session.execute(delete(TradeTeams))
-                await session.flush()
-                await session.execute(delete(TradeProposal))
-                await session.commit()
+                updated_weeks = result.mappings().all()
+                if updated_weeks:
+                    await add_week_teams_to_waivers(session, currentWeek.year, currentWeek.week)
+                    await session.execute(delete(TradeTeams))
+                    await session.flush()
+                    await session.execute(delete(TradeProposal))
+                    await cache.commit(session, updated_weeks)
+            if not updated_weeks:
+                await interaction.response.send_message("No active week")
+                return
             await interaction.response.send_message(
                 f"Locked lineups for week {currentWeek.week} in {currentWeek.year}"
             )
@@ -2636,25 +2634,31 @@ class Admin(commands.Cog):
 
     async def finishWeekTask(self, year, week, interaction=None, require_finalized=False):
         """Shared manual/scheduled finish flow for one explicit week."""
-        async with self._score_update_lock:
+        cache = self.bot.week_statuses
+        async with self._score_update_lock, cache.write_lock:
+            status = cache.get(year, week)
+            if status is None or not status.active:
+                return False
+            conditions = [
+                WeekStatus.year == year,
+                WeekStatus.week == week,
+                WeekStatus.active.is_(True),
+            ]
+            if require_finalized:
+                if not status.scores_finalized:
+                    return False
+                conditions.append(WeekStatus.scores_finalized.is_(True))
             async with self.bot.async_session() as session:
                 result = await session.execute(
-                    select(WeekStatus).where(
-                        WeekStatus.year == year, WeekStatus.week == week
-                    )
-                )
-                status = result.scalars().first()
-                if status is None or not status.active:
-                    return False
-                if require_finalized and not status.scores_finalized:
-                    return False
-            async with self.bot.async_session() as session:
-                await session.execute(
                     update(WeekStatus)
-                    .where(WeekStatus.year == year, WeekStatus.week == week)
+                    .where(*conditions)
                     .values(active=False, lineups_locked=True)
+                    .returning(*WEEK_STATUS_COLUMNS)
                 )
-                await session.commit()
+                updated_weeks = result.mappings().all()
+                if not updated_weeks:
+                    return False
+                await cache.commit(session, updated_weeks)
             if interaction is not None:
                 message = await interaction.original_response()
                 await message.edit(content=f"Deactivated week {week} in {year}")
@@ -2737,22 +2741,28 @@ class Admin(commands.Cog):
                 if message is not None:
                     await message.edit(content="No active week")
                 return False
-            async with self.bot.async_session() as session:
-                status = None
+            cache = self.bot.week_statuses
+            async with cache.write_lock, self.bot.async_session() as session:
+                updated_weeks = []
                 if processed_field is not None:
+                    status = cache.get(week.year, week.week)
+                    if status is None or not status.active or getattr(status, processed_field):
+                        return False
+                    if processed_field == "thursday_processed" and status.week == manageteam.STATESWEEK:
+                        return False
                     result = await session.execute(
-                        select(WeekStatus)
+                        update(WeekStatus)
                         .where(
                             WeekStatus.year == week.year,
                             WeekStatus.week == week.week,
                             WeekStatus.active.is_(True),
+                            getattr(WeekStatus, processed_field).is_not(True),
                         )
-                        .with_for_update()
+                        .values({processed_field: True})
+                        .returning(*WEEK_STATUS_COLUMNS)
                     )
-                    status = result.scalars().first()
-                    if status is None or getattr(status, processed_field) is True:
-                        return False
-                    if processed_field == "thursday_processed" and status.week == manageteam.STATESWEEK:
+                    updated_weeks = result.mappings().all()
+                    if not updated_weeks:
                         return False
                 leagues_result = await session.execute(
                     select(League).where(League.active, League.year == week.year)
@@ -2949,9 +2959,7 @@ class Admin(commands.Cog):
                         await session.flush()
                         session.add_all(teamOnWaiversToAdd)
                         await session.flush()
-                if status is not None:
-                    setattr(status, processed_field, True)
-                await session.commit()
+                await cache.commit(session, updated_weeks)
             return True
 
     @app_commands.command(name="forceadddrop", description="Force an add/drop (ADMIN)")
@@ -3009,18 +3017,19 @@ class Admin(commands.Cog):
         self, interaction: discord.Interaction, year: int, week: int = -1
     ):
         if await self.verifyAdmin(interaction):
-            async with self.bot.async_session() as session:
-                if week == -1:
-                    await interaction.response.send_message(
-                        f"Attempting to generate all weeks for {year}"
-                    )
-                    await session.execute(
-                        delete(WeekStatus).where(WeekStatus.year == year)
-                    )
-                    await session.flush()
-                    for k in range(1, 7):
-                        weekStatToadd = WeekStatus(
-                            week=k,
+            replace_year = week == -1
+            target = f"all weeks for {year}" if replace_year else f"week {week} for {year}"
+            await interaction.response.send_message(f"Attempting to generate {target}")
+            cache = self.bot.week_statuses
+            async with cache.write_lock, self.bot.async_session() as session:
+                stmt = delete(WeekStatus).where(WeekStatus.year == year)
+                if not replace_year:
+                    stmt = stmt.where(WeekStatus.week == week)
+                await session.execute(stmt)
+                result = await session.execute(
+                    insert(WeekStatus).values([
+                        dict(
+                            week=number,
                             year=year,
                             lineups_locked=False,
                             scores_finalized=False,
@@ -3029,33 +3038,15 @@ class Admin(commands.Cog):
                             thursday_processed=False,
                             active=True,
                         )
-                        session.add(weekStatToadd)
-                        await session.flush()
-                else:
-                    await interaction.response.send_message(
-                        f"Attempting to generate week {week} for {year}"
-                    )
-                    await session.execute(
-                        delete(WeekStatus).where(
-                            WeekStatus.year == year, WeekStatus.week == week
-                        )
-                    )
-                    await session.flush()
-                    weekStatToadd = WeekStatus(
-                        week=week,
-                        year=year,
-                        lineups_locked=False,
-                        scores_finalized=False,
-                        tuesday_processed=False,
-                        wednesday_processed=False,
-                        thursday_processed=False,
-                        active=True,
-                    )
-                    session.add(weekStatToadd)
-                    await session.flush()
-                msg = await interaction.original_response()
-                await session.commit()
-                await msg.edit(content="Success!")
+                        for number in (range(1, 7) if replace_year else [week])
+                    ]).returning(*WEEK_STATUS_COLUMNS)
+                )
+                await cache.commit(
+                    session, result.mappings().all(),
+                    replace_year=year if replace_year else None,
+                )
+            msg = await interaction.original_response()
+            await msg.edit(content="Success!")
 
     @app_commands.command(name="scoredraft", description="Score an individual draft")
     async def score_draft(self, interaction: discord.Interaction):

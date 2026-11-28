@@ -1,12 +1,12 @@
 import datetime
 import unittest
-from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 
+from week_status_cache import WeekStatusCache
 from cogs.announcements import Announcements, NEW_YORK
 from models.base import Base
 from models.draft import Draft  # Register draft tables referenced by scores.
@@ -25,10 +25,8 @@ class AsyncSessionAdapter:
     async def __aexit__(self, *args):
         self.session.close()
 
-    @asynccontextmanager
-    async def begin(self):
-        with self.session.begin():
-            yield
+    async def commit(self):
+        self.session.commit()
 
     async def flush(self):
         self.session.flush()
@@ -42,6 +40,7 @@ class AutomaticLineupLockTests(unittest.IsolatedAsyncioTestCase):
         self.engine = create_engine("sqlite://")
         Base.metadata.create_all(self.engine)
         self.cog = Announcements(SimpleNamespace(
+            week_statuses=WeekStatusCache(),
             async_session=lambda: AsyncSessionAdapter(self.engine)
         ))
         with Session(self.engine) as session:
@@ -57,6 +56,10 @@ class AutomaticLineupLockTests(unittest.IsolatedAsyncioTestCase):
                     active=active, lineups_locked=locked, scores_finalized=False,
                 ))
             session.commit()
+
+    async def asyncSetUp(self):
+        async with self.cog.bot.async_session() as session:
+            await self.cog.bot.week_statuses.load(session)
 
     def tearDown(self):
         self.engine.dispose()
@@ -124,11 +127,22 @@ class AutomaticLineupLockTests(unittest.IsolatedAsyncioTestCase):
         for week in (2, 3, 4):
             self.assertFalse(self.locked(week))
 
+    async def test_no_due_lineups_uses_only_the_cache(self):
+        self.cog.bot.async_session = Mock(side_effect=AssertionError("database access"))
+        now = datetime.datetime(2026, 7, 10, 15, tzinfo=NEW_YORK)
+        self.assertEqual(await self.cog.lock_due_lineups(now), [])
+        self.cog.bot.async_session.assert_not_called()
+
     async def test_restart_after_deadline_catches_up_only_once(self):
         now = datetime.datetime(2026, 7, 10, 16, 1, tzinfo=NEW_YORK)
         self.assertEqual(len(await self.cog.lock_due_lineups(now)), 1)
-        # A new cog represents a restart; the saved flag prevents duplicate work.
-        restarted = Announcements(self.cog.bot)
+        bot = SimpleNamespace(
+            async_session=self.cog.bot.async_session,
+            week_statuses=WeekStatusCache(),
+        )
+        async with bot.async_session() as session:
+            await bot.week_statuses.load(session)
+        restarted = Announcements(bot)
         self.assertEqual(await restarted.lock_due_lineups(now), [])
 
     async def test_previous_day_catches_up_before_today_four_pm(self):
@@ -151,6 +165,8 @@ class AutomaticLineupLockTests(unittest.IsolatedAsyncioTestCase):
         with Session(self.engine) as session:
             session.get(WeekStatus, (2026, 1)).week_start_date = datetime.date(2026, 1, 10)
             session.commit()
+        async with self.cog.bot.async_session() as session:
+            await self.cog.bot.week_statuses.load(session)
         utc = datetime.timezone.utc
         self.assertEqual(await self.cog.lock_due_lineups(
             datetime.datetime(2026, 1, 10, 20, 59, tzinfo=utc)

@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
+from week_status_cache import WeekStatusCache
 from cogs.admin import Admin
 from cogs.announcements import Announcements, NEW_YORK
 from models.base import Base
@@ -95,6 +96,7 @@ class WaiverProcessingFlowTests(unittest.IsolatedAsyncioTestCase):
         Base.metadata.create_all(self.engine)
         self.channel = SimpleNamespace(send=AsyncMock())
         self.bot = SimpleNamespace(
+            week_statuses=WeekStatusCache(),
             async_session=lambda: AsyncSessionAdapter(self.engine),
             getCurrentWeek=AsyncMock(return_value=SimpleNamespace(year=2026, week=1)),
             fetch_channel=AsyncMock(return_value=self.channel),
@@ -104,7 +106,7 @@ class WaiverProcessingFlowTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         self.engine.dispose()
 
-    def seed_week_and_league(self, week=1):
+    async def seed_week_and_league(self, week=1):
         self.bot.getCurrentWeek.return_value = SimpleNamespace(year=2026, week=week)
         with Session(self.engine) as session:
             session.add(WeekStatus(
@@ -115,9 +117,11 @@ class WaiverProcessingFlowTests(unittest.IsolatedAsyncioTestCase):
                 is_fim=True, discord_channel="123", team_size_limit=3,
             ))
             session.commit()
+        async with self.bot.async_session() as session:
+            await self.bot.week_statuses.load(session)
 
     async def test_new_week_has_all_processing_flags_false(self):
-        self.seed_week_and_league()
+        await self.seed_week_and_league()
         with Session(self.engine) as session:
             row = session.get(WeekStatus, (2026, 1))
             self.assertFalse(row.tuesday_processed)
@@ -125,7 +129,7 @@ class WaiverProcessingFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(row.thursday_processed)
 
     async def test_successful_run_sets_only_its_flag_and_skips_repeat(self):
-        self.seed_week_and_league()
+        await self.seed_week_and_league()
         self.assertTrue(await self.admin.processWaiversTask(processed_field="tuesday_processed"))
         self.assertFalse(await self.admin.processWaiversTask(processed_field="tuesday_processed"))
         with Session(self.engine) as session:
@@ -137,18 +141,19 @@ class WaiverProcessingFlowTests(unittest.IsolatedAsyncioTestCase):
         self.bot.fetch_channel.assert_not_awaited()
 
     async def test_failed_processing_does_not_set_flag(self):
-        self.seed_week_and_league()
+        await self.seed_week_and_league()
         with patch.object(
             AsyncSessionAdapter, "commit",
             new=AsyncMock(side_effect=RuntimeError("Commit failed")),
         ):
             with self.assertRaises(RuntimeError):
                 await self.admin.processWaiversTask(processed_field="wednesday_processed")
+        self.assertFalse(self.bot.week_statuses.get(2026, 1).wednesday_processed)
         with Session(self.engine) as session:
             self.assertFalse(session.get(WeekStatus, (2026, 1)).wednesday_processed)
 
     async def test_states_week_skips_thursday_but_allows_wednesday(self):
-        self.seed_week_and_league(week=7)
+        await self.seed_week_and_league(week=7)
         self.assertFalse(await self.admin.processWaiversTask(processed_field="thursday_processed"))
         self.channel.send.assert_not_awaited()
         self.assertTrue(await self.admin.processWaiversTask(processed_field="wednesday_processed"))
@@ -189,6 +194,8 @@ class WaiverProcessingFlowTests(unittest.IsolatedAsyncioTestCase):
                 team_claimed="27", team_to_drop="33",
             ))
             session.commit()
+        async with self.bot.async_session() as session:
+            await self.bot.week_statuses.load(session)
         self.assertTrue(await self.admin.processWaiversTask())
         with Session(self.engine) as session:
             self.assertEqual(session.query(TeamOwned).one().team_key, "27")

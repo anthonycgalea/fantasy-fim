@@ -18,7 +18,6 @@ from models.scores import (
     TeamOwned,
     TeamScore,
     TeamStarted,
-    WeekStatus,
 )
 from models.transactions import (
     TeamOnWaivers,
@@ -172,11 +171,7 @@ class ManageTeam(commands.Cog):
                 return result_message
 
             # Check if lineups are locked for the given week in this league
-            stmt = select(WeekStatus).where(
-                WeekStatus.year == league.year, WeekStatus.week == week
-            )
-            result = await session.execute(stmt)
-            week_status = result.scalars().first()
+            week_status = self.bot.week_statuses.get(league.year, week)
 
             if week_status and week_status.lineups_locked:
                 result_message = (
@@ -307,11 +302,7 @@ class ManageTeam(commands.Cog):
                 return
 
             # Check if lineups are locked for the given week in this league
-            stmt = select(WeekStatus).where(
-                WeekStatus.year == league.year, WeekStatus.week == week
-            )
-            result = await session.execute(stmt)
-            week_status = result.scalars().first()
+            week_status = self.bot.week_statuses.get(league.year, week)
 
             if week_status and week_status.lineups_locked:
                 await deferred.edit(
@@ -375,11 +366,7 @@ class ManageTeam(commands.Cog):
                 return
 
             # Check if lineups are locked for the given week in this league
-            stmt = select(WeekStatus).where(
-                WeekStatus.year == league.year, WeekStatus.week == week
-            )
-            result = await session.execute(stmt)
-            week_status = result.scalars().first()
+            week_status = self.bot.week_statuses.get(league.year, week)
 
             if week_status and week_status.lineups_locked:
                 await deferred.edit(

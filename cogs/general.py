@@ -221,11 +221,7 @@ class General(commands.Cog):
             league = result.scalars().first()
             if league:
                 year = league.year
-                stmt = select(WeekStatus).where(
-                    WeekStatus.year == year, WeekStatus.week == week
-                )
-                result = await session.execute(stmt)
-                week_status = result.scalars().first()
+                week_status = self.bot.week_statuses.get(year, week)
                 if not week_status:
                     await interaction.followup.send(
                         f"No status found for week {week} in year {year}."

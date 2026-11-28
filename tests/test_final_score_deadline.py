@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
+from week_status_cache import WeekStatusCache
 from cogs.admin import Admin
 from cogs.announcements import Announcements, NEW_YORK
 from models.base import Base
@@ -54,11 +55,16 @@ class FinalScoreDeadlineTests(unittest.IsolatedAsyncioTestCase):
                 ))
             session.commit()
         self.bot = SimpleNamespace(
+            week_statuses=WeekStatusCache(),
             async_session=lambda: AsyncSessionAdapter(self.engine),
         )
         self.admin = Admin(self.bot)
         self.bot.get_cog = lambda name: self.admin
         self.cog = Announcements(self.bot)
+
+    async def asyncSetUp(self):
+        async with self.bot.async_session() as session:
+            await self.bot.week_statuses.load(session)
 
     def tearDown(self):
         self.engine.dispose()
@@ -107,6 +113,8 @@ class FinalScoreDeadlineTests(unittest.IsolatedAsyncioTestCase):
                     row.week_end_date = datetime.date(2026, month, 15)
                     row.scores_finalized = False
                     session.commit()
+                async with self.bot.async_session() as session:
+                    await self.bot.week_statuses.load(session)
                 utc = datetime.timezone.utc
                 await self.cog.run_due_final_score_updates(
                     datetime.datetime(2026, month, 16, utc_hour - 1, 59, tzinfo=utc)

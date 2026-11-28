@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
+from week_status_cache import WeekStatusCache
 from cogs.manageteam import ManageTeam
 from models.base import Base
 from models.scores import FantasyTeam, FRCEvent, League, TeamOwned, TeamScore, TeamStarted
@@ -32,7 +33,9 @@ class SeasonWeekTests(unittest.IsolatedAsyncioTestCase):
             session.add(TeamScore(team_key='123', event_key='2027w6'))
             session.commit()
         self.cog = ManageTeam(SimpleNamespace(
-            async_session=lambda: LineupSession(self.engine)))
+            async_session=lambda: LineupSession(self.engine),
+            week_statuses=WeekStatusCache(),
+        ))
         self.interaction = SimpleNamespace(original_response=AsyncMock())
 
     def tearDown(self):

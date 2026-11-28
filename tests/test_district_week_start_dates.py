@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
+from week_status_cache import WeekStatusCache
 from cogs.admin import Admin, get_district_week_start_dates, get_district_week_end_dates
 from models.base import Base
 from models.scores import WeekStatus
@@ -96,6 +97,7 @@ class DistrictWeekStatusTests(unittest.IsolatedAsyncioTestCase):
         Base.metadata.create_all(self.engine)
         self.message = SimpleNamespace(edit=AsyncMock())
         self.cog = Admin(SimpleNamespace(
+            week_statuses=WeekStatusCache(),
             async_session=lambda: AsyncSessionAdapter(self.engine),
             log_message=AsyncMock(return_value=self.message),
         ))
