@@ -63,7 +63,7 @@ class Announcements(commands.Cog):
         try:
             locked_weeks = await self.lock_due_lineups()
             if locked_weeks:
-                await self.send_announcement("testing lock lineups")
+                await self.send_announcement("Fantasy lineups are now locked for the week. The deadline to change your starters has passed.")
         except Exception:
             # Rollback is handled by the transaction; retry on the next check.
             logger.exception("Automatic lineup lock check failed.")
@@ -244,7 +244,9 @@ class Announcements(commands.Cog):
             2: "wednesday_processed",
             3: "thursday_processed",
         }[now.weekday()]
-        await admin.processWaiversTask(processed_field=processed_field)
+        await admin.processWaiversTask(
+            processed_field=processed_field, scheduled_date=now.date()
+        )
 
 
 async def setup(bot):

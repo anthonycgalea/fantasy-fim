@@ -2668,57 +2668,72 @@ class Admin(commands.Cog):
         name="remind", description="Remind players to set their lineups (ADMIN)"
     )
     async def remindPlayers(self, interaction: discord.Interaction):
-        if await self.verifyAdmin(interaction):
-            await interaction.response.send_message(
-                "Reminding all users with unfilled lineups to fill them."
+        if not await self.verifyAdmin(interaction):
+            return
+
+        week = await self.bot.getCurrentWeek()
+        if week is not None and (week.year, week.week) == (2026, 6):
+            # Week 6 events use the Week 5 lineup.
+            week = self.bot.week_statuses.get(2026, 5)
+        if week is None or not week.active or week.lineups_locked:
+            await interaction.response.send_message("There is no active week with unlocked lineups.")
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        reminders_sent = 0
+        async with self.bot.async_session() as session:
+            leagues = await session.scalars(
+                select(League).where(League.active, League.is_fim, League.year == week.year)
             )
-            async with self.bot.async_session() as session:
-                leagues_result = await session.execute(
-                    select(League).where(League.active)
+            for league in leagues:
+                starter_limit = league.team_starts
+                if week.week == manageteam.STATESWEEK:
+                    starter_limit += manageteam.STATESEXTRA
+
+                teams = await session.scalars(
+                    select(FantasyTeam).where(FantasyTeam.league_id == league.league_id)
                 )
-                leagues = leagues_result.scalars().all()
-                if len(leagues) == 0:
-                    await interaction.channel.send(
-                        content="There are no active leagues!"
-                    )
-                else:
-                    for league in leagues:
-                        sendReminder = False
-                        reminderMessage = "Teams with unfilled lineups:\n"
-                        leagueTeams_result = await session.execute(
-                            select(FantasyTeam).where(
-                                FantasyTeam.league_id == league.league_id
-                            )
+                reminders = []
+                for team in teams:
+                    starters = await session.scalars(
+                        select(TeamStarted.team_number).where(
+                            TeamStarted.fantasy_team_id == team.fantasy_team_id,
+                            TeamStarted.league_id == league.league_id,
+                            TeamStarted.week == week.week,
                         )
-                        leagueTeams = leagueTeams_result.scalars().all()
-                        for team in leagueTeams:
-                            numberOfStarters_result = await session.execute(
-                                select(TeamStarted).where(
-                                    TeamStarted.fantasy_team_id == team.fantasy_team_id
-                                )
-                            )
-                            numberOfStarters = len(
-                                numberOfStarters_result.scalars().all()
-                            )
-                            if numberOfStarters < league.team_starts:
-                                sendReminder = True
-                                playersToNotify_result = await session.execute(
-                                    select(PlayerAuthorized).where(
-                                        PlayerAuthorized.fantasy_team_id
-                                        == team.fantasy_team_id
-                                    )
-                                )
-                                playersToNotify = playersToNotify_result.scalars().all()
-                                reminderMessage += f"{team.fantasy_team_name} "
-                                for player in playersToNotify:
-                                    reminderMessage += f"<@{player.player_id}> "
-                                reminderMessage += f"currently starting {numberOfStarters} of {league.team_starts}\n"
-                        if sendReminder:
-                            channel = await self.bot.fetch_channel(
-                                int(league.discord_channel)
-                            )
-                            if not channel is None:
-                                await channel.send(content=reminderMessage)
+                    )
+                    starter_count = len(starters.all())
+                    if starter_count >= starter_limit:
+                        continue
+
+                    managers = await session.scalars(
+                        select(PlayerAuthorized.player_id).where(
+                            PlayerAuthorized.fantasy_team_id == team.fantasy_team_id
+                        )
+                    )
+                    mentions = " ".join(f"<@{player_id}>" for player_id in managers)
+                    if mentions:
+                        name = discord.utils.escape_mentions(team.fantasy_team_name)
+                        reminders.append(
+                            f"{mentions} — {name} is starting {starter_count} of {starter_limit}."
+                        )
+
+                if reminders:
+                    channel = await self.bot.fetch_channel(int(league.discord_channel))
+                    if channel is not None:
+                        heading = f"Please fill your Week {week.week} lineup:"
+                        await channel.send(
+                            content="\n".join([heading, *reminders]),
+                            allowed_mentions=discord.AllowedMentions(
+                                users=True, roles=False, everyone=False, replied_user=False
+                            ),
+                        )
+                        reminders_sent += 1
+
+        if reminders_sent:
+            await interaction.followup.send(f"Sent Week {week.week} reminders to {reminders_sent} league channel(s).")
+        else:
+            await interaction.followup.send(f"No managers to remind for Week {week.week}.")
 
     @app_commands.command(
         name="processwaivers", description="Process all waivers (ADMIN)"
@@ -2728,7 +2743,7 @@ class Admin(commands.Cog):
             await interaction.response.send_message("Attempting to process waivers")
             await self.processWaiversTask(interaction)
 
-    async def processWaiversTask(self, interaction=None, processed_field=None):
+    async def processWaiversTask(self, interaction=None, processed_field=None, *, scheduled_date=None):
         """Shared manual/scheduled processing for the earliest active week."""
         if processed_field not in (
             None, "tuesday_processed", "wednesday_processed", "thursday_processed"
@@ -2736,17 +2751,24 @@ class Admin(commands.Cog):
             raise ValueError("Invalid waiver processing flag.")
         async with self._score_update_lock:
             message = await interaction.original_response() if interaction is not None else None
-            week: WeekStatus = await self.bot.getCurrentWeek()
-            if week is None:
-                if message is not None:
-                    await message.edit(content="No active week")
-                return False
             cache = self.bot.week_statuses
             async with cache.write_lock, self.bot.async_session() as session:
+                week: WeekStatus = await self.bot.getCurrentWeek()
+                if week is None:
+                    if message is not None:
+                        await message.edit(content="No active week")
+                    return False
                 updated_weeks = []
                 if processed_field is not None:
                     status = cache.get(week.year, week.week)
                     if status is None or not status.active or getattr(status, processed_field):
+                        return False
+                    start_date = status.week_start_date
+                    if (
+                        start_date is None
+                        or scheduled_date is None
+                        or start_date.isocalendar()[:2] != scheduled_date.isocalendar()[:2]
+                    ):
                         return False
                     if processed_field == "thursday_processed" and status.week == manageteam.STATESWEEK:
                         return False

@@ -185,7 +185,7 @@ class AutomaticLineupLockTests(unittest.IsolatedAsyncioTestCase):
         self.cog.send_announcement = AsyncMock()
         await Announcements.lineup_lock_check.coro(self.cog)
         await Announcements.lineup_lock_check.coro(self.cog)
-        self.cog.send_announcement.assert_awaited_once_with("testing lock lineups")
+        self.cog.send_announcement.assert_awaited_once_with("Fantasy lineups are now locked for the week. The deadline to change your starters has passed.")
 
 
 if __name__ == "__main__":

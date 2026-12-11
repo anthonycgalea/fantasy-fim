@@ -20,19 +20,19 @@ class AnnouncementDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def run_announcement(self, channel_id="123"):
         with patch.dict(os.environ, {"ANNOUNCEMENTS_CHANNEL_ID": channel_id}):
-            await self.cog.send_announcement("testing lock lineups")
+            await self.cog.send_announcement("Fantasy lineups are now locked for the week. The deadline to change your starters has passed.")
 
     async def test_sends_exact_message_to_configured_channel(self):
         await self.run_announcement()
         self.bot.get_channel.assert_called_once_with(123)
-        self.channel.send.assert_awaited_once_with("testing lock lineups")
+        self.channel.send.assert_awaited_once_with("Fantasy lineups are now locked for the week. The deadline to change your starters has passed.")
         self.bot.fetch_channel.assert_not_awaited()
 
     async def test_fetches_channel_when_not_cached(self):
         self.bot.get_channel.return_value = None
         await self.run_announcement()
         self.bot.fetch_channel.assert_awaited_once_with(123)
-        self.channel.send.assert_awaited_once_with("testing lock lineups")
+        self.channel.send.assert_awaited_once_with("Fantasy lineups are now locked for the week. The deadline to change your starters has passed.")
 
     async def test_missing_or_invalid_channel_skips_send(self):
         for value in ("", "invalid", "0", "-1"):

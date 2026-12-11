@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session
 
 from week_status_cache import WeekStatusCache
@@ -75,7 +75,9 @@ class ScheduledWaiverTests(unittest.IsolatedAsyncioTestCase):
         await self.cog.run_scheduled_waiver_processing(
             datetime.datetime(2026, 10, 20, 7, tzinfo=NEW_YORK)
         )
-        self.admin.processWaiversTask.assert_awaited_once_with(processed_field="tuesday_processed")
+        self.admin.processWaiversTask.assert_awaited_once_with(
+            processed_field="tuesday_processed", scheduled_date=datetime.date(2026, 10, 20)
+        )
 
     async def test_seven_am_follows_est_edt(self):
         for month, day, utc_hour in ((1, 20, 12), (7, 21, 11)):
@@ -106,11 +108,12 @@ class WaiverProcessingFlowTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         self.engine.dispose()
 
-    async def seed_week_and_league(self, week=1):
+    async def seed_week_and_league(self, week=1, start_date=datetime.date(2026, 10, 24)):
         self.bot.getCurrentWeek.return_value = SimpleNamespace(year=2026, week=week)
         with Session(self.engine) as session:
             session.add(WeekStatus(
                 year=2026, week=week, active=True, lineups_locked=True, scores_finalized=False,
+                week_start_date=start_date,
             ))
             session.add(League(
                 league_id=1, league_name="Test", year=2026, active=True,
@@ -130,8 +133,12 @@ class WaiverProcessingFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_successful_run_sets_only_its_flag_and_skips_repeat(self):
         await self.seed_week_and_league()
-        self.assertTrue(await self.admin.processWaiversTask(processed_field="tuesday_processed"))
-        self.assertFalse(await self.admin.processWaiversTask(processed_field="tuesday_processed"))
+        self.assertTrue(await self.admin.processWaiversTask(
+            processed_field="tuesday_processed", scheduled_date=datetime.date(2026, 10, 20),
+        ))
+        self.assertFalse(await self.admin.processWaiversTask(
+            processed_field="tuesday_processed", scheduled_date=datetime.date(2026, 10, 20),
+        ))
         with Session(self.engine) as session:
             row = session.get(WeekStatus, (2026, 1))
             self.assertTrue(row.tuesday_processed)
@@ -147,20 +154,80 @@ class WaiverProcessingFlowTests(unittest.IsolatedAsyncioTestCase):
             new=AsyncMock(side_effect=RuntimeError("Commit failed")),
         ):
             with self.assertRaises(RuntimeError):
-                await self.admin.processWaiversTask(processed_field="wednesday_processed")
+                await self.admin.processWaiversTask(
+                    processed_field="wednesday_processed", scheduled_date=datetime.date(2026, 10, 21),
+                )
         self.assertFalse(self.bot.week_statuses.get(2026, 1).wednesday_processed)
         with Session(self.engine) as session:
             self.assertFalse(session.get(WeekStatus, (2026, 1)).wednesday_processed)
 
     async def test_states_week_skips_thursday_but_allows_wednesday(self):
-        await self.seed_week_and_league(week=7)
-        self.assertFalse(await self.admin.processWaiversTask(processed_field="thursday_processed"))
+        await self.seed_week_and_league(week=7, start_date=datetime.date(2026, 10, 24))
+        self.assertFalse(await self.admin.processWaiversTask(
+            processed_field="thursday_processed", scheduled_date=datetime.date(2026, 10, 22),
+        ))
         self.channel.send.assert_not_awaited()
-        self.assertTrue(await self.admin.processWaiversTask(processed_field="wednesday_processed"))
+        self.assertTrue(await self.admin.processWaiversTask(
+            processed_field="wednesday_processed", scheduled_date=datetime.date(2026, 10, 21),
+        ))
         with Session(self.engine) as session:
             row = session.get(WeekStatus, (2026, 7))
             self.assertFalse(row.thursday_processed)
             self.assertTrue(row.wednesday_processed)
+
+    async def run_waiver_scheduler(self, day):
+        self.bot.get_cog = Mock(return_value=self.admin)
+        self.bot.getCurrentWeek.side_effect = lambda: next(
+            (status for status in self.bot.week_statuses.ordered() if status.active), None
+        )
+        await Announcements(self.bot).run_scheduled_waiver_processing(
+            # The next UTC day is still the scheduled evening in New York.
+            datetime.datetime(2026, 10, day + 1, 1, tzinfo=datetime.timezone.utc)
+        )
+
+    async def test_scheduled_processes_week_starting_same_saturday(self):
+        await self.seed_week_and_league(start_date=datetime.date(2026, 10, 24))
+        for day, weekday in enumerate(("tuesday", "wednesday", "thursday"), start=20):
+            with self.subTest(weekday=weekday):
+                await self.run_waiver_scheduler(day)
+                field = f"{weekday}_processed"
+                with Session(self.engine) as session:
+                    self.assertTrue(getattr(session.get(WeekStatus, (2026, 1)), field))
+                self.assertTrue(getattr(self.bot.week_statuses.get(2026, 1), field))
+
+    async def assert_scheduled_waivers_skip_without_week_status_update(self):
+        statements = []
+
+        @event.listens_for(self.engine, "before_cursor_execute")
+        def capture_statement(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement.lower())
+
+        for day in (20, 21, 22):
+            with self.subTest(day=day):
+                statements.clear()
+                await self.run_waiver_scheduler(day)
+                self.assertFalse(any(sql.startswith("update weekstatus") for sql in statements))
+        self.channel.send.assert_not_awaited()
+
+    async def test_scheduled_skips_when_start_date_is_missing(self):
+        await self.seed_week_and_league(start_date=None)
+        await self.assert_scheduled_waivers_skip_without_week_status_update()
+
+    async def test_scheduled_skips_when_earliest_start_date_is_in_another_week(self):
+        await self.seed_week_and_league(start_date=datetime.date(2026, 10, 18))
+        with Session(self.engine) as session:
+            session.add(WeekStatus(
+                year=2026, week=2, active=True, lineups_locked=True, scores_finalized=False,
+                week_start_date=datetime.date(2026, 10, 24),
+            ))
+            session.commit()
+        async with self.bot.async_session() as session:
+            await self.bot.week_statuses.load(session)
+
+        await self.assert_scheduled_waivers_skip_without_week_status_update()
+
+    async def test_scheduled_skips_when_no_week_is_active(self):
+        await self.assert_scheduled_waivers_skip_without_week_status_update()
 
     async def test_no_active_week_does_not_process(self):
         self.bot.getCurrentWeek.return_value = None

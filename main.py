@@ -68,6 +68,7 @@ class FantasyFiMBot(commands.Bot):
         return await logChannel.send(embed=embed)
 
     def run_scheduled_district_update(self):
+        asyncio.run_coroutine_threadsafe(self.wait_until_ready(), self.loop).result()
         while True:
             now = time.localtime()
             if now.tm_hour == 7 and now.tm_min == 0:
@@ -155,6 +156,7 @@ class FantasyFiMBot(commands.Bot):
         await self.load_extension("cogs.drafting")
         await self.load_extension("cogs.manageteam")
         await self.tree.sync(guild=discord.Object(id=os.getenv("GUILD_ID")))
+        threading.Thread(target=self.run_scheduled_district_update, daemon=True).start()
 
     async def on_ready(self):
         logger.info("The bot is alive!")
@@ -164,8 +166,6 @@ class FantasyFiMBot(commands.Bot):
                 type=discord.ActivityType.competing, name=str("Fantasy FiM!")
             )
         )
-
-        threading.Thread(target=self.run_scheduled_district_update, daemon=True).start()
 
         logger.info("Bot startup complete!")
 
